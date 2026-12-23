@@ -1,14 +1,16 @@
-
 package com.eventcalendar.app
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.ContentValues
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
@@ -28,9 +30,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
+import android.app.DownloadManager
+import android.webkit.URLUtil
 import java.io.File
 import java.io.FileOutputStream
-import java.net.URLDecoder
 
 class MainActivity : ComponentActivity() {
 
@@ -42,16 +45,13 @@ class MainActivity : ComponentActivity() {
     private val startUrl =
         "https://script.google.com/macros/s/AKfycbx10qxP0XUh3Yke0J2pU2mmDeHxSpeC4UbhluBQv6OJeOeeDXTZDrGEjOkrD_QzdhDq/exec"
 
-    // File chooser
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
 
         val data = result.data
 
-        val results = if (
-            result.resultCode == RESULT_OK && data != null
-        ) {
+        val results = if (result.resultCode == RESULT_OK && data != null) {
             WebChromeClient.FileChooserParams.parseResult(
                 result.resultCode,
                 data
@@ -127,7 +127,6 @@ class MainActivity : ComponentActivity() {
 
     @Deprecated("Deprecated in Android")
     override fun onBackPressed() {
-
         if (::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
             return
@@ -165,15 +164,9 @@ class MainActivity : ComponentActivity() {
             setAcceptThirdPartyCookies(webView, true)
         }
 
-        webView.addJavascriptInterface(
-    AndroidBridge(),
-    "AndroidShare"
-)
-
-webView.addJavascriptInterface(
-    AndroidPdfShareBridge(),
-    "AndroidPdfShare"
-)
+        webView.addJavascriptInterface(AndroidBridge(), "AndroidShare")
+        webView.addJavascriptInterface(AndroidPdfShareBridge(), "AndroidPdfShare")
+        webView.addJavascriptInterface(AndroidDownloadBridge(), "AndroidDownload")
 
         webView.webViewClient = object : WebViewClient() {
 
@@ -181,7 +174,16 @@ webView.addJavascriptInterface(
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean {
-                return handleUrl(request.url)
+                val uri = request.url
+
+                // HTTP/HTTPS লিংক WebView নিজেই খুলবে।
+                if (uri.scheme.equals("http", true) ||
+                    uri.scheme.equals("https", true)
+                ) {
+                    return false
+                }
+
+                return handleExternalUrl(uri)
             }
 
             @Deprecated("Deprecated in Android")
@@ -189,13 +191,18 @@ webView.addJavascriptInterface(
                 view: WebView,
                 url: String
             ): Boolean {
-                return handleUrl(Uri.parse(url))
+                val uri = Uri.parse(url)
+
+                if (uri.scheme.equals("http", true) ||
+                    uri.scheme.equals("https", true)
+                ) {
+                    return false
+                }
+
+                return handleExternalUrl(uri)
             }
 
-            override fun onPageFinished(
-                view: WebView,
-                url: String
-            ) {
+            override fun onPageFinished(view: WebView, url: String) {
                 installNativeShareBridge()
             }
 
@@ -243,8 +250,11 @@ webView.addJavascriptInterface(
 
                 val popup = WebView(this@MainActivity)
 
-                popup.settings.javaScriptEnabled = true
-                popup.settings.domStorageEnabled = true
+                popup.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    javaScriptCanOpenWindowsAutomatically = true
+                }
 
                 popup.webViewClient = object : WebViewClient() {
 
@@ -252,9 +262,44 @@ webView.addJavascriptInterface(
                         v: WebView,
                         request: WebResourceRequest
                     ): Boolean {
+                        val uri = request.url
 
-                        handleUrl(request.url)
-                        popup.destroy()
+                        if (uri.scheme.equals("http", true) ||
+                            uri.scheme.equals("https", true)
+                        ) {
+                            webView.loadUrl(uri.toString())
+                        } else {
+                            handleExternalUrl(uri)
+                        }
+
+                        popup.post {
+                            popup.stopLoading()
+                            popup.destroy()
+                        }
+
+                        return true
+                    }
+
+                    @Deprecated("Deprecated in Android")
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView,
+                        url: String
+                    ): Boolean {
+                        val uri = Uri.parse(url)
+
+                        if (uri.scheme.equals("http", true) ||
+                            uri.scheme.equals("https", true)
+                        ) {
+                            webView.loadUrl(uri.toString())
+                        } else {
+                            handleExternalUrl(uri)
+                        }
+
+                        popup.post {
+                            popup.stopLoading()
+                            popup.destroy()
+                        }
+
                         return true
                     }
                 }
@@ -267,85 +312,69 @@ webView.addJavascriptInterface(
         }
 
         webView.setDownloadListener(
-            DownloadListener {
-                url,
-                userAgent,
-                contentDisposition,
-                mimeType,
-                _ ->
+            DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
 
-                if (url.startsWith("blob:")) {
-
-                    Toast.makeText(
-                        this,
-                        "এই PDF-এর জন্য ওয়েবসাইটের Share অপশন ব্যবহার করুন।",
-                        Toast.LENGTH_LONG
-                    ).show()
-
+                if (url.startsWith("blob:", true)) {
+                    toast("এই ফাইলটি ওয়েবসাইটের ডাউনলোড অপশন দিয়ে সংরক্ষণ করুন।")
                 } else {
-
-                    try {
-                        val request =
-                            android.app.DownloadManager.Request(
-                                Uri.parse(url)
-                            )
-
-                        request.setMimeType(mimeType)
-                        request.addRequestHeader(
-                            "User-Agent",
-                            userAgent
-                        )
-
-                        CookieManager.getInstance()
-                            .getCookie(url)?.let {
-                                request.addRequestHeader("Cookie", it)
-                            }
-
-                        request.setTitle(
-                            URLDecoder.decode(
-                                contentDisposition ?: "Download",
-                                "UTF-8"
-                            )
-                        )
-
-                        request.setDescription("EVENT CALENDAR")
-
-                        request.setNotificationVisibility(
-                            android.app.DownloadManager.Request
-                                .VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                        )
-
-                        request.setDestinationInExternalPublicDir(
-                            Environment.DIRECTORY_DOWNLOADS,
-                            "EventCalendar_${System.currentTimeMillis()}.${extensionFor(mimeType)}"
-                        )
-
-                        val manager = getSystemService(
-                            DOWNLOAD_SERVICE
-                        ) as android.app.DownloadManager
-
-                        manager.enqueue(request)
-
-                        Toast.makeText(
-                            this,
-                            "ডাউনলোড শুরু হয়েছে",
-                            Toast.LENGTH_SHORT
-                        ).show()
-
-                    } catch (_: Exception) {
-                        Toast.makeText(
-                            this,
-                            "ডাউনলোড করা যায়নি",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                    downloadHttpFile(
+                        url,
+                        userAgent,
+                        contentDisposition,
+                        mimeType
+                    )
                 }
             }
         )
     }
 
-    private fun installNativeShareBridge() {
+    private fun downloadHttpFile(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        try {
+            val request = DownloadManager.Request(Uri.parse(url))
 
+            request.setMimeType(mimeType)
+            request.addRequestHeader(
+                "User-Agent",
+                userAgent ?: webView.settings.userAgentString
+            )
+
+            CookieManager.getInstance().getCookie(url)?.let {
+                request.addRequestHeader("Cookie", it)
+            }
+
+            val fileName = URLUtil.guessFileName(
+                url,
+                contentDisposition,
+                mimeType
+            )
+
+            request.setTitle(fileName)
+            request.setDescription("EVENT CALENDAR")
+            request.setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+            )
+
+            request.setDestinationInExternalPublicDir(
+                Environment.DIRECTORY_DOWNLOADS,
+                "EventCalendar_${System.currentTimeMillis()}_$fileName"
+            )
+
+            val manager = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            manager.enqueue(request)
+
+            toast("ডাউনলোড শুরু হয়েছে। Downloads ফোল্ডারে পাবেন।")
+
+        } catch (e: Exception) {
+            toast("ডাউনলোড করা যায়নি: ${e.message}")
+        }
+    }
+
+    private fun installNativeShareBridge() {
         webView.evaluateJavascript(
             """
             (function() {
@@ -355,7 +384,6 @@ webView.addJavascriptInterface(
               try {
                 Object.defineProperty(navigator, 'share', {
                   configurable: true,
-
                   value: async function(data) {
                     data = data || {};
 
@@ -366,11 +394,7 @@ webView.addJavascriptInterface(
                         let binary = '';
                         const chunk = 0x8000;
 
-                        for (
-                          let i = 0;
-                          i < bytes.length;
-                          i += chunk
-                        ) {
+                        for (let i = 0; i < bytes.length; i += chunk) {
                           binary += String.fromCharCode.apply(
                             null,
                             bytes.subarray(i, i + chunk)
@@ -401,22 +425,13 @@ webView.addJavascriptInterface(
         )
     }
 
-    private fun handleUrl(uri: Uri): Boolean {
-
+    private fun handleExternalUrl(uri: Uri): Boolean {
         val scheme = uri.scheme?.lowercase() ?: return false
 
         return when (scheme) {
-
-            "http", "https" -> {
-                webView.loadUrl(uri.toString())
-                true
-            }
-
             "tel" -> {
                 try {
-                    startActivity(
-                        Intent(Intent.ACTION_DIAL, uri)
-                    )
+                    startActivity(Intent(Intent.ACTION_DIAL, uri))
                 } catch (_: Exception) {
                     toast("ফোন অ্যাপ পাওয়া যায়নি")
                 }
@@ -425,9 +440,7 @@ webView.addJavascriptInterface(
 
             "mailto", "sms", "smsto" -> {
                 try {
-                    startActivity(
-                        Intent(Intent.ACTION_SENDTO, uri)
-                    )
+                    startActivity(Intent(Intent.ACTION_SENDTO, uri))
                 } catch (_: Exception) {
                     toast("উপযুক্ত অ্যাপ পাওয়া যায়নি")
                 }
@@ -449,9 +462,7 @@ webView.addJavascriptInterface(
 
             else -> {
                 try {
-                    startActivity(
-                        Intent(Intent.ACTION_VIEW, uri)
-                    )
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
                 } catch (_: Exception) {
                     toast("এই লিংকটি খোলা যাচ্ছে না")
                 }
@@ -463,155 +474,179 @@ webView.addJavascriptInterface(
     private inner class AndroidBridge {
 
         @JavascriptInterface
-        fun shareText(
-            title: String,
-            text: String,
-            url: String
-        ) {
+        fun shareText(title: String, text: String, url: String) {
             runOnUiThread {
+                try {
+                    val content = listOf(text, url)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
 
-                val content = listOf(text, url)
-                    .filter { it.isNotBlank() }
-                    .joinToString("\n")
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        putExtra(Intent.EXTRA_TEXT, content)
+                    }
 
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, title)
-                    putExtra(Intent.EXTRA_TEXT, content)
+                    startActivity(
+                        Intent.createChooser(intent, "শেয়ার করুন")
+                    )
+                } catch (_: Exception) {
+                    toast("শেয়ার করা যায়নি")
                 }
-
-                startActivity(
-                    Intent.createChooser(intent, "শেয়ার করুন")
-                )
             }
         }
 
         @JavascriptInterface
-        fun shareFile(
-            name: String,
-            mime: String,
-            base64: String
-        ) {
+        fun shareFile(name: String, mime: String, base64: String) {
             runOnUiThread {
-
-                try {
-                    val bytes = Base64.decode(
-                        base64,
-                        Base64.DEFAULT
-                    )
-
-                    val folder = File(
-                        cacheDir,
-                        "shared"
-                    ).apply {
-                        mkdirs()
-                    }
-
-                    val safeName = name.replace(
-                        Regex("[^A-Za-z0-9._-]"),
-                        "_"
-                    ).ifBlank {
-                        "document.pdf"
-                    }
-
-                    val file = File(folder, safeName)
-
-                    FileOutputStream(file).use {
-                        it.write(bytes)
-                    }
-
-                    val contentUri =
-                        FileProvider.getUriForFile(
-                            this@MainActivity,
-                            "$packageName.fileprovider",
-                            file
-                        )
-
-                    val intent = Intent(
-                        Intent.ACTION_SEND
-                    ).apply {
-                        type = mime.ifBlank {
-                            "application/pdf"
-                        }
-
-                        putExtra(
-                            Intent.EXTRA_STREAM,
-                            contentUri
-                        )
-
-                        addFlags(
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        )
-                    }
-
-                    startActivity(
-                        Intent.createChooser(
-                            intent,
-                            "PDF শেয়ার করুন"
-                        )
-                    )
-
-                } catch (e: Exception) {
-                    toast("ফাইল শেয়ার করা যায়নি: ${e.message}")
-                }
+                shareBase64File(name, mime, base64)
             }
         }
     }
 
     private inner class AndroidPdfShareBridge {
 
-    @JavascriptInterface
-    fun sharePdf(base64: String, fileName: String) {
-        runOnUiThread {
-            try {
-                val bytes = Base64.decode(
-                    base64,
-                    Base64.DEFAULT
+        @JavascriptInterface
+        fun sharePdf(base64: String, fileName: String) {
+            runOnUiThread {
+                shareBase64File(
+                    fileName,
+                    "application/pdf",
+                    base64
                 )
+            }
+        }
+    }
 
-                val folder = File(cacheDir, "shared").apply {
-                    mkdirs()
+    private inner class AndroidDownloadBridge {
+
+        @JavascriptInterface
+        fun saveBase64File(
+            fileName: String,
+            mimeType: String,
+            base64: String
+        ) {
+            runOnUiThread {
+                try {
+                    val bytes = Base64.decode(base64, Base64.DEFAULT)
+                    saveToDownloads(fileName, mimeType, bytes)
+                } catch (e: Exception) {
+                    toast("ফাইল সংরক্ষণ করা যায়নি: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun shareBase64File(
+        name: String,
+        mime: String,
+        base64: String
+    ) {
+        try {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+
+            val folder = File(cacheDir, "shared").apply {
+                mkdirs()
+            }
+
+            val safeName = safeFileName(name)
+            val file = File(folder, safeName)
+
+            FileOutputStream(file).use {
+                it.write(bytes)
+            }
+
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file
+            )
+
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime.ifBlank { "application/octet-stream" }
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+
+            startActivity(
+                Intent.createChooser(intent, "ফাইল শেয়ার করুন")
+            )
+
+        } catch (e: Exception) {
+            toast("ফাইল শেয়ার করা যায়নি: ${e.message}")
+        }
+    }
+
+    private fun saveToDownloads(
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray
+    ) {
+        val safeName = safeFileName(fileName)
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(
+                        MediaStore.MediaColumns.MIME_TYPE,
+                        mimeType.ifBlank { "application/octet-stream" }
+                    )
+                    put(
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS
+                    )
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
 
-                val safeName = fileName.replace(
-                    Regex("[^A-Za-z0-9._-]"),
-                    "_"
-                ).ifBlank {
-                    "Information_Report.pdf"
+                val resolver = contentResolver
+                val uri = resolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values
+                ) ?: throw Exception("ফাইল তৈরি করা যায়নি")
+
+                resolver.openOutputStream(uri)?.use {
+                    it.write(bytes)
+                } ?: throw Exception("ফাইল লেখা যায়নি")
+
+                val completed = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
+
+                resolver.update(uri, completed, null, null)
+
+            } else {
+                // Android 6–9: অ্যাপের নিজস্ব Downloads ফোল্ডারে সংরক্ষণ।
+                val folder = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: throw Exception("স্টোরেজ পাওয়া যায়নি")
+
+                if (!folder.exists()) folder.mkdirs()
 
                 val file = File(folder, safeName)
 
                 FileOutputStream(file).use {
                     it.write(bytes)
                 }
-
-                val contentUri = FileProvider.getUriForFile(
-                    this@MainActivity,
-                    "$packageName.fileprovider",
-                    file
-                )
-
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "application/pdf"
-                    putExtra(Intent.EXTRA_STREAM, contentUri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-
-                startActivity(
-                    Intent.createChooser(intent, "PDF শেয়ার করুন")
-                )
-
-            } catch (e: Exception) {
-                toast("PDF শেয়ার করা যায়নি: ${e.message}")
             }
+
+            toast("ফাইল Downloads-এ সংরক্ষণ হয়েছে")
+
+        } catch (e: Exception) {
+            toast("ফাইল সংরক্ষণ ব্যর্থ: ${e.message}")
         }
     }
-}
+
+    private fun safeFileName(name: String): String {
+        return name
+            .substringAfterLast("/")
+            .substringAfterLast("\\")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank { "EventCalendar_file" }
+    }
+
     private fun checkConnectionAndLoad() {
-
         if (isOnline()) {
-
             offlineView.visibility = View.GONE
             webView.visibility = View.VISIBLE
 
@@ -620,14 +655,12 @@ webView.addJavascriptInterface(
             } else {
                 webView.reload()
             }
-
         } else {
             showOffline()
         }
     }
 
     private fun showOffline() {
-
         runOnUiThread {
             webView.visibility = View.GONE
             offlineView.visibility = View.VISIBLE
@@ -635,15 +668,9 @@ webView.addJavascriptInterface(
     }
 
     private fun isOnline(): Boolean {
-
-        val cm = getSystemService(
-            CONNECTIVITY_SERVICE
-        ) as ConnectivityManager
-
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         val network = cm.activeNetwork ?: return false
-
-        val caps = cm.getNetworkCapabilities(network)
-            ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
 
         return caps.hasCapability(
             NetworkCapabilities.NET_CAPABILITY_INTERNET
@@ -652,33 +679,28 @@ webView.addJavascriptInterface(
         )
     }
 
-    private fun extensionFor(mime: String?): String =
-        when (mime?.lowercase()) {
-            "application/pdf" -> "pdf"
-            "image/png" -> "png"
-            "image/jpeg" -> "jpg"
-            else -> "bin"
+    private fun toast(message: String) {
+        runOnUiThread {
+            Toast.makeText(
+                this,
+                message,
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    override fun onDestroy() {
+        if (::webView.isInitialized) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+
+            webView.removeJavascriptInterface("AndroidShare")
+            webView.removeJavascriptInterface("AndroidPdfShare")
+            webView.removeJavascriptInterface("AndroidDownload")
+            webView.stopLoading()
+            webView.destroy()
         }
 
-    private fun toast(message: String) {
-        Toast.makeText(
-            this,
-            message,
-            Toast.LENGTH_LONG
-        ).show()
+        super.onDestroy()
     }
-
-  
-override fun onDestroy() {
-
-    if (::webView.isInitialized) {
-        webView.removeJavascriptInterface("AndroidShare")
-        webView.removeJavascriptInterface("AndroidPdfShare")
-        webView.stopLoading()
-        webView.destroy()
-    }
-
-    super.onDestroy()
-}
-
 }
