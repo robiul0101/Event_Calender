@@ -166,9 +166,14 @@ class MainActivity : ComponentActivity() {
         }
 
         webView.addJavascriptInterface(
-            AndroidBridge(),
-            "AndroidShare"
-        )
+    AndroidBridge(),
+    "AndroidShare"
+)
+
+webView.addJavascriptInterface(
+    AndroidPdfShareBridge(),
+    "AndroidPdfShare"
+)
 
         webView.webViewClient = object : WebViewClient() {
 
@@ -553,6 +558,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private inner class AndroidPdfShareBridge {
+
+    @JavascriptInterface
+    fun sharePdf(base64: String, fileName: String) {
+        runOnUiThread {
+            try {
+                val bytes = Base64.decode(
+                    base64,
+                    Base64.DEFAULT
+                )
+
+                val folder = File(cacheDir, "shared").apply {
+                    mkdirs()
+                }
+
+                val safeName = fileName.replace(
+                    Regex("[^A-Za-z0-9._-]"),
+                    "_"
+                ).ifBlank {
+                    "Information_Report.pdf"
+                }
+
+                val file = File(folder, safeName)
+
+                FileOutputStream(file).use {
+                    it.write(bytes)
+                }
+
+                val contentUri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "$packageName.fileprovider",
+                    file
+                )
+
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/pdf"
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+
+                startActivity(
+                    Intent.createChooser(intent, "PDF শেয়ার করুন")
+                )
+
+            } catch (e: Exception) {
+                toast("PDF শেয়ার করা যায়নি: ${e.message}")
+            }
+        }
+    }
+}
     private fun checkConnectionAndLoad() {
 
         if (isOnline()) {
@@ -618,6 +673,7 @@ class MainActivity : ComponentActivity() {
         if (::webView.isInitialized) {
             webView.removeJavascriptInterface("AndroidShare")
             webView.destroy()
+            webView.removeJavascriptInterface("AndroidPdfShare")
         }
 
         super.onDestroy()
