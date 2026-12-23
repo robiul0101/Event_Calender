@@ -668,14 +668,17 @@ webView.addJavascriptInterface(
         ).show()
     }
 
-    override fun onDestroy() {
+  
+override fun onDestroy() {
 
-        if (::webView.isInitialized) {
-            webView.removeJavascriptInterface("AndroidShare")
-            webView.destroy()
-            webView.removeJavascriptInterface("AndroidPdfShare")
-        }
-
-        super.onDestroy()
+    if (::webView.isInitialized) {
+        webView.removeJavascriptInterface("AndroidShare")
+        webView.removeJavascriptInterface("AndroidPdfShare")
+        webView.stopLoading()
+        webView.destroy()
     }
+
+    super.onDestroy()
+}
+
 }
